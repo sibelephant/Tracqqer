@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import { db } from "../db/index.js";
 import { teams, teamMembers, teamSettings } from "../db/schema.js";
 import { eq, and } from "drizzle-orm";
+import { canAccessTeam } from "../utils/authorization.js";
 
 const router = Router();
 
@@ -492,6 +493,17 @@ router.get("/:teamId/members", async (req: Request, res: Response) => {
     const limit = parseInt((req.query.limit as string) || "50");
     const offset = parseInt((req.query.offset as string) || "0");
 
+    if (!(await canAccessTeam(teamId, req.user))) {
+      res.status(403).json({
+        error: {
+          code: "403",
+          message: "Forbidden",
+          timestamp: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+
     const teamMembers_ = await db.query.teamMembers.findMany({
       where: eq(teamMembers.teamId, teamId),
       with: {
@@ -577,8 +589,19 @@ router.patch(
       const [updatedMember] = await db
         .update(teamMembers)
         .set({ role })
-        .where(eq(teamMembers.id, memberId))
+        .where(and(eq(teamMembers.id, memberId), eq(teamMembers.teamId, teamId)))
         .returning();
+
+      if (!updatedMember) {
+        res.status(404).json({
+          error: {
+            code: "404",
+            message: "Member not found",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
 
       res.json({
         memberId: updatedMember.id,
@@ -635,7 +658,21 @@ router.delete(
         return;
       }
 
-      await db.delete(teamMembers).where(eq(teamMembers.id, memberId));
+      const [removedMember] = await db
+        .delete(teamMembers)
+        .where(and(eq(teamMembers.id, memberId), eq(teamMembers.teamId, teamId)))
+        .returning();
+
+      if (!removedMember) {
+        res.status(404).json({
+          error: {
+            code: "404",
+            message: "Member not found",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
 
       res.json({
         message: "Member removed from team",
@@ -668,6 +705,17 @@ router.get("/:teamId/settings", async (req: Request, res: Response) => {
     }
 
     const { teamId } = req.params;
+
+    if (!(await canAccessTeam(teamId, req.user))) {
+      res.status(403).json({
+        error: {
+          code: "403",
+          message: "Forbidden",
+          timestamp: new Date().toISOString(),
+        },
+      });
+      return;
+    }
 
     const settings = await db.query.teamSettings.findFirst({
       where: eq(teamSettings.teamId, teamId),

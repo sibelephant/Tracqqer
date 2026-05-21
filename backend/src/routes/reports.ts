@@ -1,7 +1,12 @@
 import { Router, Request, Response } from "express";
 import { db } from "../db/index.js";
-import { sessions, teamMembers } from "../db/schema.js";
-import { eq, and, gte, lte } from "drizzle-orm";
+import { sessions } from "../db/schema.js";
+import { eq, and, gte, lte, inArray } from "drizzle-orm";
+import {
+  canAccessUserTimeData,
+  getAccessibleUserIds,
+  isGlobalAdmin,
+} from "../utils/authorization.js";
 
 const router = Router();
 
@@ -34,7 +39,23 @@ router.get("/productivity", async (req: Request, res: Response) => {
     );
 
     if (userId) {
+      if (!(await canAccessUserTimeData(userId, req.user))) {
+        res.status(403).json({
+          error: {
+            code: "403",
+            message: "Forbidden",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
       whereCondition = and(whereCondition, eq(sessions.userId, userId));
+    } else if (!isGlobalAdmin(req.user)) {
+      whereCondition = and(
+        whereCondition,
+        inArray(sessions.userId, await getAccessibleUserIds(req.user)),
+      );
     }
 
     const sessionData = await db.query.sessions.findMany({
@@ -147,12 +168,21 @@ router.get("/productivity/export", async (req: Request, res: Response) => {
     const endDate = req.query.endDate
       ? new Date(req.query.endDate as string)
       : new Date();
+    const accessibleUserIds = isGlobalAdmin(req.user)
+      ? undefined
+      : await getAccessibleUserIds(req.user);
 
     const sessionData = await db.query.sessions.findMany({
-      where: and(
-        gte(sessions.startTime, startDate),
-        lte(sessions.startTime, endDate),
-      ),
+      where: accessibleUserIds
+        ? and(
+            gte(sessions.startTime, startDate),
+            lte(sessions.startTime, endDate),
+            inArray(sessions.userId, accessibleUserIds),
+          )
+        : and(
+            gte(sessions.startTime, startDate),
+            lte(sessions.startTime, endDate),
+          ),
       with: {
         user: true,
       },
@@ -248,10 +278,16 @@ router.get("/team-activity", async (req: Request, res: Response) => {
     dayEnd.setHours(23, 59, 59, 999);
 
     const todaySessions = await db.query.sessions.findMany({
-      where: and(
-        gte(sessions.startTime, dayStart),
-        lte(sessions.startTime, dayEnd),
-      ),
+      where: isGlobalAdmin(req.user)
+        ? and(
+            gte(sessions.startTime, dayStart),
+            lte(sessions.startTime, dayEnd),
+          )
+        : and(
+            gte(sessions.startTime, dayStart),
+            lte(sessions.startTime, dayEnd),
+            inArray(sessions.userId, await getAccessibleUserIds(req.user)),
+          ),
       with: {
         user: true,
         team: true,

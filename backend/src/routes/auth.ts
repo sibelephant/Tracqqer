@@ -1,16 +1,26 @@
 import { Router, Request, Response } from "express";
 import { db } from "../db/index.js";
-import { users, refreshTokens, teamMembers, teams } from "../db/schema.js";
-import { eq, and } from "drizzle-orm";
+import { users, refreshTokens } from "../db/schema.js";
+import { eq, and, gt } from "drizzle-orm";
+import { authMiddleware } from "../middleware/auth.js";
 import {
   generateToken,
   generateRefreshToken,
+  getRefreshTokenExpiresAt,
   hashPassword,
   comparePassword,
   verifyRefreshToken,
 } from "../utils/auth.js";
 
 const router = Router();
+
+async function persistRefreshToken(userId: string, token: string) {
+  await db.insert(refreshTokens).values({
+    userId,
+    token,
+    expiresAt: getRefreshTokenExpiresAt(),
+  });
+}
 
 interface RegisterBody {
   email: string;
@@ -77,6 +87,8 @@ router.post(
         email: newUser.email,
         role: newUser.role!,
       });
+
+      await persistRefreshToken(newUser.id, refreshToken);
 
       res.status(201).json({
         userId: newUser.id,
@@ -164,6 +176,8 @@ router.post(
         role: user.role!,
       });
 
+      await persistRefreshToken(user.id, refreshToken);
+
       res.json({
         userId: user.id,
         email: user.email,
@@ -221,8 +235,32 @@ router.post(
         return;
       }
 
+      const storedRefreshToken = await db.query.refreshTokens.findFirst({
+        where: and(
+          eq(refreshTokens.token, refreshToken),
+          eq(refreshTokens.userId, payload.userId),
+          gt(refreshTokens.expiresAt, new Date()),
+        ),
+      });
+
+      if (!storedRefreshToken) {
+        res.status(401).json({
+          error: {
+            code: "401",
+            message: "Invalid refresh token",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
       const newToken = generateToken(payload);
       const newRefreshToken = generateRefreshToken(payload);
+
+      await db
+        .delete(refreshTokens)
+        .where(eq(refreshTokens.id, storedRefreshToken.id));
+      await persistRefreshToken(payload.userId, newRefreshToken);
 
       res.json({
         token: newToken,
@@ -242,26 +280,41 @@ router.post(
   },
 );
 
+interface LogoutBody {
+  refreshToken?: string;
+}
+
 // Logout
-router.post("/logout", async (req: Request, res: Response) => {
-  try {
-    res.json({
-      message: "Successfully logged out",
-    });
-  } catch (error) {
-    console.error("Logout error:", error);
-    res.status(500).json({
-      error: {
-        code: "500",
-        message: "Internal server error",
-        timestamp: new Date().toISOString(),
-      },
-    });
-  }
-});
+router.post(
+  "/logout",
+  async (req: Request<{}, {}, LogoutBody>, res: Response) => {
+    try {
+      const { refreshToken } = req.body;
+
+      if (refreshToken) {
+        await db
+          .delete(refreshTokens)
+          .where(eq(refreshTokens.token, refreshToken));
+      }
+
+      res.json({
+        message: "Successfully logged out",
+      });
+    } catch (error) {
+      console.error("Logout error:", error);
+      res.status(500).json({
+        error: {
+          code: "500",
+          message: "Internal server error",
+          timestamp: new Date().toISOString(),
+        },
+      });
+    }
+  },
+);
 
 // Get Current User
-router.get("/me", async (req: Request, res: Response) => {
+router.get("/me", authMiddleware, async (req: Request, res: Response) => {
   try {
     if (!req.user) {
       res.status(401).json({
@@ -325,6 +378,7 @@ interface UpdateProfileBody {
 // Update User Profile
 router.patch(
   "/me",
+  authMiddleware,
   async (req: Request<{}, {}, UpdateProfileBody>, res: Response) => {
     try {
       if (!req.user) {
@@ -382,6 +436,7 @@ interface ChangePasswordBody {
 // Change Password
 router.post(
   "/change-password",
+  authMiddleware,
   async (req: Request<{}, {}, ChangePasswordBody>, res: Response) => {
     try {
       if (!req.user) {

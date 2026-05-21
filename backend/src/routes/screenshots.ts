@@ -1,9 +1,29 @@
 import { Router, Request, Response } from "express";
+import rateLimit from "express-rate-limit";
 import { db } from "../db/index.js";
 import { screenshots, sessions } from "../db/schema.js";
-import { eq, and } from "drizzle-orm";
+import { eq, desc, sql } from "drizzle-orm";
+import { getAuthorizedSession } from "../utils/authorization.js";
 
 const router = Router();
+
+// Throttle configuration for screenshots
+const captureScreenshotLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 30, // Limit each IP or user to 30 requests per 5 mins
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => {
+    return req.user?.userId || req.ip || "unknown";
+  },
+  message: {
+    error: {
+      code: "429",
+      message: "Too many screenshots captured, please try again later.",
+      timestamp: new Date().toISOString(),
+    },
+  },
+});
 
 interface CaptureScreenshotBody {
   sessionId: string;
@@ -15,6 +35,7 @@ interface CaptureScreenshotBody {
 // Capture Screenshot
 router.post(
   "/capture",
+  captureScreenshotLimiter,
   async (req: Request<{}, {}, CaptureScreenshotBody>, res: Response) => {
     try {
       if (!req.user) {
@@ -50,6 +71,17 @@ router.post(
           error: {
             code: "404",
             message: "Session not found",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      if (session.userId !== req.user.userId) {
+        res.status(403).json({
+          error: {
+            code: "403",
+            message: "Forbidden",
             timestamp: new Date().toISOString(),
           },
         });
@@ -126,7 +158,12 @@ router.get("/:screenshotId", async (req: Request, res: Response) => {
       return;
     }
 
-    if (screenshot.session.userId !== req.user.userId) {
+    const authorizedSession = await getAuthorizedSession(
+      screenshot.sessionId,
+      req.user,
+    );
+
+    if (!authorizedSession.authorized) {
       res.status(403).json({
         error: {
           code: "403",
@@ -175,14 +212,44 @@ router.get(
       }
 
       const { sessionId } = req.params;
-      const limit = parseInt((req.query.limit as string) || "50");
-      const offset = parseInt((req.query.offset as string) || "0");
+      const limit = parseInt((req.query.limit as string) || "50", 10);
+      const offset = parseInt((req.query.offset as string) || "0", 10);
+      const authorizedSession = await getAuthorizedSession(sessionId, req.user);
 
-      const sessionScreenshots = await db.query.screenshots.findMany({
-        where: eq(screenshots.sessionId, sessionId),
-        limit,
-        offset,
-      });
+      if (!authorizedSession.session) {
+        res.status(404).json({
+          error: {
+            code: "404",
+            message: "Session not found",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      if (!authorizedSession.authorized) {
+        res.status(403).json({
+          error: {
+            code: "403",
+            message: "Forbidden",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const [sessionScreenshots, [{ count }]] = await Promise.all([
+        db.query.screenshots.findMany({
+          where: eq(screenshots.sessionId, sessionId),
+          limit: Math.min(100, Math.max(1, limit)), // cap at 100 limit
+          offset: Math.max(0, offset),
+          orderBy: [desc(screenshots.timestamp)],
+        }),
+        db
+          .select({ count: sql<number>`count(*)` })
+          .from(screenshots)
+          .where(eq(screenshots.sessionId, sessionId)),
+      ]);
 
       const result = sessionScreenshots.map((s) => ({
         screenshotId: s.id,
@@ -193,7 +260,7 @@ router.get(
 
       res.json({
         screenshots: result,
-        total: sessionScreenshots.length,
+        total: Number(count) || 0,
         limit,
         offset,
       });
@@ -236,6 +303,35 @@ router.patch(
 
       const { screenshotId } = req.params;
       const { blurred, blurType } = req.body;
+
+      const screenshot = await db.query.screenshots.findFirst({
+        where: eq(screenshots.id, screenshotId),
+        with: {
+          session: true,
+        },
+      });
+
+      if (!screenshot) {
+        res.status(404).json({
+          error: {
+            code: "404",
+            message: "Screenshot not found",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      if (screenshot.session.userId !== req.user.userId) {
+        res.status(403).json({
+          error: {
+            code: "403",
+            message: "Forbidden",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
 
       const [updatedScreenshot] = await db
         .update(screenshots)

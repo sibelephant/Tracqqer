@@ -1,7 +1,8 @@
 import { Router, Request, Response } from "express";
 import { db } from "../db/index.js";
-import { sessions, activityEvents, screenshots } from "../db/schema.js";
+import { sessions } from "../db/schema.js";
 import { eq, and, gte, lte } from "drizzle-orm";
+import { canAccessUserTimeData } from "../utils/authorization.js";
 
 const router = Router();
 
@@ -28,7 +29,7 @@ router.get("/:userId", async (req: Request, res: Response) => {
       : new Date();
     const format = (req.query.format as string) || "summary";
 
-    if (userId !== req.user.userId && req.user.role !== "manager") {
+    if (!(await canAccessUserTimeData(userId, req.user))) {
       res.status(403).json({
         error: {
           code: "403",
@@ -149,7 +150,7 @@ router.get("/:userId/export", async (req: Request, res: Response) => {
       ? new Date(req.query.endDate as string)
       : new Date();
 
-    if (userId !== req.user.userId && req.user.role !== "manager") {
+    if (!(await canAccessUserTimeData(userId, req.user))) {
       res.status(403).json({
         error: {
           code: "403",

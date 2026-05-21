@@ -1,7 +1,11 @@
 import { Router, Request, Response } from "express";
 import { db } from "../db/index.js";
-import { sessions, activityEvents, screenshots } from "../db/schema.js";
+import { sessions } from "../db/schema.js";
 import { eq, and, gte, lte } from "drizzle-orm";
+import {
+  canAccessTeam,
+  canAccessUserTimeData,
+} from "../utils/authorization.js";
 
 const router = Router();
 
@@ -38,6 +42,17 @@ router.post(
           error: {
             code: "400",
             message: "Missing required fields",
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      if (!(await canAccessTeam(teamId, req.user))) {
+        res.status(403).json({
+          error: {
+            code: "403",
+            message: "Forbidden",
             timestamp: new Date().toISOString(),
           },
         });
@@ -235,6 +250,18 @@ router.get("/", async (req: Request, res: Response) => {
     }
 
     const userId = (req.query.userId as string) || req.user.userId;
+
+    if (!(await canAccessUserTimeData(userId, req.user))) {
+      res.status(403).json({
+        error: {
+          code: "403",
+          message: "Forbidden",
+          timestamp: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+
     const startDate = req.query.startDate
       ? new Date(req.query.startDate as string)
       : undefined;
